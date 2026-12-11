@@ -50,7 +50,9 @@ TEAMMATES = 5
 TTOE_CAP_SEC = 300
 STEADY_CLIP_SEC = 60
 DOOR_CLIP_SEC = 30
-MEMORY_LIMIT = "4GB"
+# DuckDB's buffer cap (process RSS runs a few GB above it). The nightly runner has 16 GB; at 4 GB the bus year
+# window ran out of memory once 2026 passed ~20M segment rows.
+MEMORY_LIMIT = "8GB"
 # A vehicle's day counts as a service day only with this many trips that day (default 2; a bus can legitimately run 1).
 MIN_DAY_TRIPS = {"bus": 1}
 DEFAULT_MIN_DAY_TRIPS = 2
@@ -125,7 +127,8 @@ _DATA_DAYS = "SELECT DISTINCT service_date FROM read_parquet($1) WHERE service_d
 
 def _per(keys: str) -> str:
     """Per-vehicle metrics grouped by ``keys``: "number" for the line, "route_id, number" for bus routes.
-    ``days`` lists only service days (>= __MIN__ trips that day on these keys)."""
+    ``days`` lists only service days (>= __MIN__ trips that day on these keys). ``trips`` sums the per-day distinct
+    trip counts (same as distinct (service_date, trip_id)) so the big table carries no DISTINCT aggregate."""
     return f"""
 WITH clipped AS (
   SELECT *, greatest(least(delta, {STEADY_CLIP_SEC}), -{STEADY_CLIP_SEC}) AS steady_delta FROM car_seg
@@ -135,11 +138,12 @@ day_trips AS (
   SELECT {keys}, service_date, count(DISTINCT trip_id) AS n FROM car_seg GROUP BY {keys}, service_date
 ),
 svc AS (
-  SELECT {keys}, list(service_date ORDER BY service_date) AS days FROM day_trips WHERE n >= __MIN__ GROUP BY {keys}
+  SELECT {keys}, sum(n) AS trips,
+    list(service_date ORDER BY service_date) FILTER (WHERE n >= __MIN__) AS days
+  FROM day_trips GROUP BY {keys}
 ),
 agg AS (
   SELECT {keys},
-  count(DISTINCT (service_date, trip_id)) AS trips,
   avg(delta) AS seg_travel,
   CASE WHEN count(dwell_clip) = 0 THEN NULL ELSE sum(dwell_clip) / count(*) END AS seg_dwell,
   avg(exp_travel) AS seg_exp,
@@ -151,7 +155,8 @@ agg AS (
   count(DISTINCT route_id) AS routes
 FROM clipped JOIN own USING ({keys}) GROUP BY {keys}
 )
-SELECT agg.*, coalesce(svc.days, []) AS days FROM agg LEFT JOIN svc USING ({keys}) ORDER BY {keys}
+SELECT {keys}, svc.trips, agg.* EXCLUDE ({keys}), coalesce(svc.days, []) AS days
+FROM agg JOIN svc USING ({keys}) ORDER BY {keys}
 """
 
 
@@ -324,6 +329,8 @@ def car_stats(
         con.execute(_CAR_SEG.replace("__NUMBER__", _BUS_NUMBER if is_bus else "cars[i]"), args)
         con.execute(_CAR_DEV)
         adj = dict(con.execute(_adj("number")).fetchall())
+        route_adj = {(r, n): v for r, n, v in con.execute(_adj("route_id, number")).fetchall()} if is_bus else {}
+        con.execute("DROP TABLE car_dev")  # one row per car-segment; free it before the heavy per-car queries
         per_car = con.execute(_PER_CAR.replace("__MIN__", str(mind)))
         cols = [c[0] for c in per_car.description]
         cars = [dict(zip(cols, r)) for r in per_car.fetchall()]
@@ -336,7 +343,6 @@ def car_stats(
         by_route: dict[str, list[dict]] = {}
         if is_bus:
             route_days = dict(con.execute(_ROUTE_DAYS).fetchall())
-            route_adj = {(r, n): v for r, n, v in con.execute(_adj("route_id, number")).fetchall()}
             per_route = con.execute(_PER_ROUTE_CAR.replace("__MIN__", str(mind)))
             rcols = [c[0] for c in per_route.description]
             for r in per_route.fetchall():
